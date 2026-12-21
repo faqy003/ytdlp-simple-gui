@@ -1153,7 +1153,11 @@ def app_icon():
 
 def main():
     try:
-        base_dir = os.path.dirname(os.path.abspath(__file__))
+        if getattr(sys, 'frozen', False):
+            # PyInstaller 单文件版把脚本解包到临时目录，这里要用 exe 所在目录。
+            base_dir = os.path.dirname(os.path.abspath(sys.executable))
+        else:
+            base_dir = os.path.dirname(os.path.abspath(__file__))
         if base_dir and os.path.isdir(base_dir):
             os.chdir(base_dir)
     except NameError:
