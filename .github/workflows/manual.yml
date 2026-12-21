@@ -1,0 +1,144 @@
+name: Build and Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-and-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build x64
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12 (x64)
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          architecture: x64
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            .github/workflows/build-and-release.yml
+
+      - name: Install build dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip install "pyinstaller==6.22.3"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify Python architecture
+        shell: pwsh
+        run: |
+          python -c "import struct, sys; bits = struct.calcsize('P') * 8; print(f'Python {sys.version.split()[0]} ({bits}-bit)'); sys.exit(0 if bits == 64 else 1)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build one-file exe with PyInstaller
+        shell: pwsh
+        run: |
+          # yt-dlp 和 FFmpeg 不打包进 exe：由用户自行下载并放在 exe 同目录（见 README）。
+          python -m PyInstaller --noconfirm --clean --onefile --windowed `
+            --name youtube-dl `
+            --distpath dist `
+            --workpath build/work `
+            --specpath build `
+            youtube-dl.pyw
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $src = 'dist/youtube-dl.exe'
+          $dst = 'dist/youtube-dl-windows-x64.exe'
+          if (-not (Test-Path -LiteralPath $src)) { Write-Error "Missing build output: $src"; exit 1 }
+          Move-Item -LiteralPath $src -Destination $dst -Force
+          Get-Item -LiteralPath $dst | Select-Object Name, Length
+          Get-FileHash -LiteralPath $dst -Algorithm SHA256 | Format-List
+
+      - name: Verify exe architecture
+        shell: pwsh
+        run: |
+          python -c "import pefile, sys; pe = pefile.PE(r'dist/youtube-dl-windows-x64.exe'); machine = pe.FILE_HEADER.Machine; bits = {0x8664: 64, 0x14c: 32}.get(machine); print(f'PE machine: 0x{machine:x} ({bits}-bit)'); sys.exit(0 if bits == 64 else 1)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Smoke test exe startup
+        shell: pwsh
+        run: |
+          # 用 offscreen 平台在无交互桌面的 runner 上启动 exe，确认打包完整、启动后不会立即退出。
+          $env:QT_QPA_PLATFORM = 'offscreen'
+          $exe = (Resolve-Path -LiteralPath "dist/youtube-dl-windows-x64.exe").Path
+          $smoke = New-Item -ItemType Directory -Force -Path (Join-Path $env:RUNNER_TEMP 'smoke')
+          $p = Start-Process -FilePath $exe -WorkingDirectory $smoke.FullName -PassThru
+          Start-Sleep -Seconds 10
+          if ($p.HasExited) {
+            Write-Error "exe exited early with code $($p.ExitCode)"
+            exit 1
+          }
+          & taskkill /PID $p.Id /T /F | Out-Null
+          Write-Host 'Smoke test passed: GUI stayed running for 10 seconds.'
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: youtube-dl-windows-x64
+          path: dist/youtube-dl-windows-x64.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: youtube-dl-windows-*
+          path: release
+          merge-multiple: true
+
+      - name: Generate checksums
+        working-directory: release
+        run: |
+          ls -l
+          sha256sum youtube-dl-windows-x64.exe > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Compute version from today's date
+        id: version
+        run: |
+          # 用 Asia/Shanghai 的当天日期，避免 GitHub runner 的 UTC 时钟在晚间差一天。
+          version="$(TZ=Asia/Shanghai date +%Y.%m.%d)"
+          echo "tag=v${version}" >> "$GITHUB_OUTPUT"
+          echo "name=ytdlp-simple-gui ${version}" >> "$GITHUB_OUTPUT"
+          echo "Version: v${version}"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.version.outputs.tag }}
+          TITLE: ${{ steps.version.outputs.name }}
+        run: |
+          cat > release-notes.md <<'EOF'
+          ## 独立可执行文件
+          本版本由 `youtube-dl.pyw` 通过 PyInstaller 编译，内置 Python 与图形界面依赖，无需安装 Python 即可运行。
+
+          不含 yt-dlp 与 FFmpeg。
+          EOF
+
+          echo "Publishing release $TAG ($TITLE)"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "Release $TAG already exists; replacing its assets."
+            gh release upload "$TAG" release/* --clobber
+          else
+            gh release create "$TAG" release/* --title "$TITLE" --notes-file release-notes.md
+          fi
